@@ -91,7 +91,7 @@ const DEFAULT_SETTINGS: Settings = {
   protect: true,
   minifyJson: true,
   diff: false,
-  forceKeep: '\\n, ., ?, !',
+  forceKeep: '., ?, !',
 };
 
 function loadSettings(): Settings {

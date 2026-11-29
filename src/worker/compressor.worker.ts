@@ -158,7 +158,7 @@ async function initialise(request: Extract<WorkerRequest, { type: 'init' }>): Pr
   const canUseGpu = !request.forceWasm && 'gpu' in ctx.navigator;
   const devices: ComputeDevice[] = canUseGpu ? ['webgpu', 'wasm'] : ['wasm'];
   const sources = request.cachedOnly ? [true, false] : [false];
-  let lastError: unknown = null;
+  const attemptErrors: string[] = [];
 
   for (const device of devices) {
     for (const cachedOnly of sources) {
@@ -173,7 +173,12 @@ async function initialise(request: Extract<WorkerRequest, { type: 'init' }>): Pr
         post({ type: 'ready', device, warmupMs });
         return;
       } catch (error) {
-        lastError = error;
+        const detail = error instanceof Error ? error.message : String(error);
+        // Keep every attempt's error, labelled by device, so a failure says
+        // which backend failed and why instead of only surfacing the last
+        // attempt's error.
+        attemptErrors.push(`${device}: ${detail}`);
+        console.error(`Model load failed on ${device}:`, detail);
         try {
           await candidate?.model.dispose();
         } catch {
@@ -182,7 +187,7 @@ async function initialise(request: Extract<WorkerRequest, { type: 'init' }>): Pr
       }
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'Model failed to load'));
+  throw new Error(attemptErrors.length > 0 ? attemptErrors.join(' | ') : 'Model failed to load');
 }
 
 /* ----------------------------------- Compression ----------------------------------- */
@@ -253,7 +258,17 @@ async function compress(id: number, text: string, settings: CompressionSettings)
   const jobs = pieces.filter((p) => p.kind === 'prose' && wordCount(p.text) >= MIN_WORDS_TO_COMPRESS).length;
 
   // Stage 2: semantic pruning of every prose piece.
-  const forceTokens = settings.forceKeep.slice(0, MAX_FORCE_TOKENS);
+  // LLMLingua-2 rejects any force token that does not encode to at least one
+  // non-special model token (a bare newline encodes to nothing), so drop those
+  // instead of failing the whole compression. This also covers the old shipped
+  // default, which included "\n", and anything a user types that cannot be
+  // force-kept.
+  const compressor = loaded;
+  const specialIds = new Set(compressor.tokenizer.all_special_ids);
+  const forceTokens = settings.forceKeep.slice(0, MAX_FORCE_TOKENS).filter((token) => {
+    const ids = compressor.tokenizer.encode(token, { add_special_tokens: false });
+    return ids.length > 0 && !ids.some((id) => specialIds.has(id));
+  });
   let done = 0;
   let output = '';
   for (const piece of pieces) {
