@@ -22,8 +22,6 @@ import type {
 // Relative paths are used on purpose: onnxruntime-web does not export these files.
 import wasmPlainUrl from '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm?url';
 import wasmPlainGlueUrl from '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs?url';
-import wasmGpuUrl from '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.wasm?url';
-import wasmGpuGlueUrl from '../../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.asyncify.mjs?url';
 
 /**
  * ONNX export of microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank with an int8
@@ -56,16 +54,13 @@ if (onnxWasm) {
   onnxWasm.proxy = false;
 }
 
-let wasmPathsDevice: ComputeDevice | null = null;
-/** Configure the matching runtime files before creating a session, including after a device fallback. */
-function configureWasmPaths(device: ComputeDevice): void {
-  if (wasmPathsDevice === device || !onnxWasm) return;
+let wasmPathsConfigured = false;
+/** Point the runtime at the plain (non-WebGPU) WASM files before creating a session. */
+function configureWasmPaths(): void {
+  if (wasmPathsConfigured || !onnxWasm) return;
   const abs = (url: string): string => new URL(url, ctx.location.href).href;
-  onnxWasm.wasmPaths =
-    device === 'webgpu'
-      ? { mjs: abs(wasmGpuGlueUrl), wasm: abs(wasmGpuUrl) }
-      : { mjs: abs(wasmPlainGlueUrl), wasm: abs(wasmPlainUrl) };
-  wasmPathsDevice = device;
+  onnxWasm.wasmPaths = { mjs: abs(wasmPlainGlueUrl), wasm: abs(wasmPlainUrl) };
+  wasmPathsConfigured = true;
 }
 
 /* ---------------------------------- Tokenizers ---------------------------------- */
@@ -126,18 +121,23 @@ function createProgressReporter(): (info: { status: string; file?: string; loade
   };
 }
 
-async function loadModel(device: ComputeDevice, cachedOnly: boolean): Promise<Compressor> {
-  configureWasmPaths(device);
-  post({ type: 'phase', phase: cachedOnly ? 'load' : 'download', device });
+async function loadModel(): Promise<Compressor> {
+  configureWasmPaths();
+  post({ type: 'phase', phase: 'download', device: 'wasm' });
   const onProgress = createProgressReporter();
   const encoder = await getEncoder('o200k_base');
-  const config = await AutoConfig.from_pretrained(MODEL_ID, { progress_callback: onProgress, local_files_only: cachedOnly });
+  // local_files_only stays false: transformers.js reads the browser cache
+  // first anyway, so a stored model loads from the device with no network.
+  // (Asking for local files only is not an option here: it requires
+  // env.allowLocalModels, which is deliberately off so the app never probes
+  // /models/ on the static host.)
+  const config = await AutoConfig.from_pretrained(MODEL_ID, { progress_callback: onProgress, local_files_only: false });
   return LLMLingua2.WithBERTMultilingual(MODEL_ID, {
-    transformerJSConfig: { device, dtype: 'q8' },
+    transformerJSConfig: { device: 'wasm', dtype: 'q8' },
     oaiTokenizer: encoder,
     pretrainedConfig: config,
-    pretrainedTokenizerOptions: { progress_callback: onProgress, local_files_only: cachedOnly },
-    modelSpecificOptions: { device, dtype: 'q8', progress_callback: onProgress, local_files_only: cachedOnly },
+    pretrainedTokenizerOptions: { progress_callback: onProgress, local_files_only: false },
+    modelSpecificOptions: { device: 'wasm', dtype: 'q8', progress_callback: onProgress, local_files_only: false },
   });
 }
 
@@ -150,44 +150,38 @@ async function warmUp(compressor: Compressor): Promise<number> {
   return Math.round(performance.now() - start);
 }
 
-async function initialise(request: Extract<WorkerRequest, { type: 'init' }>): Promise<void> {
+async function initialise(): Promise<void> {
   if (loaded) {
     post({ type: 'ready', device: loadedDevice, warmupMs: 0 });
     return;
   }
-  const canUseGpu = !request.forceWasm && 'gpu' in ctx.navigator;
-  const devices: ComputeDevice[] = canUseGpu ? ['webgpu', 'wasm'] : ['wasm'];
-  const sources = request.cachedOnly ? [true, false] : [false];
-  const attemptErrors: string[] = [];
-
-  for (const device of devices) {
-    for (const cachedOnly of sources) {
-      if (!cachedOnly && !ctx.navigator.onLine) continue; // offline: a network attempt cannot succeed
-      let candidate: Compressor | null = null;
-      try {
-        candidate = await loadModel(device, cachedOnly);
-        post({ type: 'phase', phase: 'warmup', device });
-        const warmupMs = await warmUp(candidate);
-        loaded = candidate;
-        loadedDevice = device;
-        post({ type: 'ready', device, warmupMs });
-        return;
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        // Keep every attempt's error, labelled by device, so a failure says
-        // which backend failed and why instead of only surfacing the last
-        // attempt's error.
-        attemptErrors.push(`${device}: ${detail}`);
-        console.error(`Model load failed on ${device}:`, detail);
-        try {
-          await candidate?.model.dispose();
-        } catch {
-          /* ignore */
-        }
-      }
+  // WebAssembly only, on purpose. transformers.js serialises ONNX session
+  // creation through one shared promise chain (webInitChain) that stays
+  // rejected after a failed attempt, so a failed WebGPU attempt would make
+  // the WASM fallback rethrow the WebGPU error instead of ever trying WASM
+  // (verified: on a GPU-less browser the fallback failed with the exact
+  // WebGPU error). WASM is fast enough for this model — the sample prompt
+  // compresses in about 1.4 s — and it works everywhere, including iOS.
+  // Do not re-add a WebGPU attempt before this one without a fresh worker
+  // (a new worker resets the chain).
+  let candidate: Compressor | null = null;
+  try {
+    candidate = await loadModel();
+    post({ type: 'phase', phase: 'warmup', device: 'wasm' });
+    const warmupMs = await warmUp(candidate);
+    loaded = candidate;
+    loadedDevice = 'wasm';
+    post({ type: 'ready', device: 'wasm', warmupMs });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error('Model load failed on wasm:', detail);
+    try {
+      await candidate?.model.dispose();
+    } catch {
+      /* ignore */
     }
+    throw new Error(`wasm: ${detail}`);
   }
-  throw new Error(attemptErrors.length > 0 ? attemptErrors.join(' | ') : 'Model failed to load');
 }
 
 /* ----------------------------------- Compression ----------------------------------- */
@@ -328,7 +322,7 @@ ctx.onmessage = (event) => {
         post({ type: 'ready', device: loadedDevice, warmupMs: 0 });
         break;
       }
-      initPromise ??= initialise(request).catch((error: unknown) => {
+      initPromise ??= initialise().catch((error: unknown) => {
         initPromise = null; // allow a retry
         post({ type: 'error', scope: 'init', message: messageOf(error) });
       });

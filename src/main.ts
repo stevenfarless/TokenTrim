@@ -75,7 +75,6 @@ const formatBytes = (bytes: number): string => {
 
 const ua = navigator.userAgent;
 const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const isMobile = isIOS || /Android|Mobile/i.test(ua);
 const isStandalone =
   (navigator as Navigator & { standalone?: boolean }).standalone === true ||
   window.matchMedia('(display-mode: standalone)').matches;
@@ -336,7 +335,7 @@ function initModel(): void {
   el.progressBar.style.width = '0%';
   el.progressLabel.hidden = false;
   el.progressLabel.textContent = modelCached ? 'Loading the model from this device…' : 'Starting download…';
-  send({ type: 'init', cachedOnly: modelCached, forceWasm: isMobile });
+  send({ type: 'init' });
 }
 
 async function detectCachedModel(): Promise<boolean> {

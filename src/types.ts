@@ -57,7 +57,7 @@ export interface DownloadProgress {
 }
 
 export type WorkerRequest =
-  | { type: 'init'; cachedOnly: boolean; forceWasm: boolean }
+  | { type: 'init' }
   | { type: 'count'; id: number; text: string; encoding: EncodingName }
   | { type: 'compress'; id: number; text: string; settings: CompressionSettings };
 
