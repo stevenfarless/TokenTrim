@@ -27,10 +27,11 @@
   },
   "overrides": {
     "workbox-build": {
-      "glob": "^14.0.3"
+      "glob": "^15.0.14"
     },
     "filelist": {
       "minimatch": "^11.0.6"
-    }
+    },
+    "minimatch": "^11.0.31"
   }
 }
